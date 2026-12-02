@@ -6,6 +6,7 @@ from __future__ import annotations
 import concurrent.futures
 import datetime as dt
 import email.utils
+import html
 import html.parser
 import json
 import os
@@ -54,9 +55,16 @@ def fetch(url: str) -> bytes:
 
 
 def fetch_official_feed() -> bytes:
-    """The publisher feed rejects the crawler user agent used for transcript pages."""
-    with urllib.request.urlopen(OFFICIAL_FEED_URL, timeout=45) as response:
-        return response.read()
+    """Fetch RSS normally; reject HTML/block pages explicitly."""
+    request = urllib.request.Request(
+        OFFICIAL_FEED_URL, headers={"Accept": "application/rss+xml, application/xml, text/xml"}
+    )
+    with urllib.request.urlopen(request, timeout=20) as response:
+        data = response.read()
+        mime = response.headers.get_content_type()
+        if mime == "text/html" or data.lstrip().lower().startswith((b"<!doctype html", b"<html")):
+            raise ValueError(f"Publisher returned HTML instead of RSS (HTTP {response.status}, {mime})")
+        return data
 
 
 def sitemap_urls() -> list[str]:
@@ -201,17 +209,59 @@ def episode_key(audio: str) -> str:
 def official_episode_metadata() -> dict[str, dict[str, str]]:
     """Get publisher-authored descriptions for episodes still present in its RSS."""
     root = ET.fromstring(fetch_official_feed())
+    if root.tag != "rss" or root.find("channel") is None:
+        raise ValueError("Publisher response is not an RSS channel")
     content = "{http://purl.org/rss/1.0/modules/content/}"
     metadata: dict[str, dict[str, str]] = {}
     for item in root.findall("./channel/item"):
         enclosure = item.find("enclosure")
         audio = enclosure.get("url", "") if enclosure is not None else ""
         if audio:
-            metadata[episode_key(audio)] = {
+            notes = {
                 "description": item.findtext("description") or "",
                 "content": item.findtext(f"{content}encoded") or item.findtext("description") or "",
             }
+            for alias in episode_aliases({"audio": audio, "url": item.findtext("link") or ""}):
+                metadata[alias] = notes
     return metadata
+
+
+def notes_score(value: str) -> tuple[int, int]:
+    """Prefer more visible text, then links/images and formatting for equal text."""
+    plain = html.unescape(re.sub(r"<[^>]+>", " ", value))
+    size = len(re.sub(r"\s+", "", plain))
+    rich = len(re.findall(r"<(?:a|img|p|br|li|h[1-6])\b", value, flags=re.I))
+    return size, rich
+
+
+def preserve_richer_notes(target: dict[str, str], candidate: dict[str, str]) -> bool:
+    changed = False
+    for field in ("description", "content"):
+        value = candidate.get(field) or ""
+        old = target.get(field) or ""
+        # A short source or missing field must never erase the archived notes.
+        if value and notes_score(value) > notes_score(old):
+            target[field] = value
+            changed = True
+    return changed
+
+
+def public_detail_notes(episode: dict[str, str]) -> dict[str, str]:
+    """Read publisher-authored notes from the public single-episode page."""
+    url = episode["url"]
+    eid = url.rsplit("/", 1)[-1]
+    with urllib.request.urlopen(url, timeout=15) as response:
+        page = response.read().decode("utf-8")
+    script = re.search(r'<script\b[^>]*\bid="__NEXT_DATA__"[^>]*>(.*?)</script>', page, re.S)
+    if script is None:
+        raise ValueError("No public episode data")
+    item = json.loads(script[1])["props"]["pageProps"]["episode"]
+    if item.get("eid") != eid or item.get("pid") != XIAOYUZHOU_ID:
+        raise ValueError("Unexpected episode or podcast ID")
+    candidates = [v for v in (item.get("shownotes"), item.get("description"))
+                  if isinstance(v, str) and v.strip()]
+    notes = max(candidates, key=notes_score, default="")
+    return {"description": notes, "content": notes}
 
 
 def rfc2822(value: str) -> str:
@@ -311,27 +361,15 @@ def main() -> int:
         publisher_metadata = {}
     archived = {episode["url"]: episode for episode in existing}
     archived_by_alias = {alias: episode for episode in existing for alias in episode_aliases(episode)}
-    matched = 0
     for episode in episodes:
         # Keep an already published GUID if a transcript page appears later.
         previous = next((archived_by_alias[a] for a in sorted(episode_aliases(episode))
                          if a in archived_by_alias), None)
-        if previous and episode["url"] not in archived:
+        if previous:
             episode["url"] = previous["url"]
-        publisher = publisher_metadata.get(episode_key(episode["audio"]))
-        if publisher:
-            matched += 1
-            episode["description"] = publisher["description"] or episode["description"]
-            episode["content"] = publisher["content"] or episode["content"]
-        else:
-            # Do not replace detailed archived notes with a short page summary
-            # when the publisher is unavailable or has removed an older item.
-            previous = archived.get(episode["url"], {})
-            for field in ("description", "content"):
-                if len(previous.get(field, "")) > len(episode.get(field, "")):
-                    episode[field] = previous[field]
-            print(f"Publisher notes unavailable for {episode['title']}; preserving available notes.")
-    print(f"Matched publisher notes for {matched}/{len(episodes)} current episodes by audio ID.")
+            preserve_richer_notes(episode, previous)
+            if not episode.get("transcript"):
+                episode["transcript"] = previous.get("transcript", "")
 
     # The source currently lists only recent episodes.  Refresh those entries while
     # retaining every archived item already in the published feed.
@@ -342,16 +380,64 @@ def main() -> int:
     except (OSError, ValueError, KeyError, TypeError) as exc:
         print(f"Could not read public Xiaoyuzhou episodes: {exc}", file=sys.stderr)
         public_episodes = []
-    known = {alias for episode in merged.values() for alias in episode_aliases(episode)}
+    known = {alias: episode for episode in merged.values() for alias in episode_aliases(episode)}
     added = 0
+    public_matched = 0
+    public_updated = 0
+    detail_ok = 0
+    # Limit detail requests to the newest 12 public episodes and use bounded concurrency.
+    recent = sorted(public_episodes, key=lambda e: e["published"], reverse=True)[:12]
+    detail_notes = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+        jobs = {pool.submit(public_detail_notes, e): e for e in recent}
+        for future in concurrent.futures.as_completed(jobs):
+            episode = jobs[future]
+            try:
+                notes = future.result()
+                if notes["content"]:
+                    detail_notes[episode["url"]] = notes
+                    detail_ok += 1
+            except Exception as exc:
+                print(f"Public detail notes unavailable for {episode['title']}: {exc}", file=sys.stderr)
     for episode in public_episodes:
         aliases = episode_aliases(episode)
-        if episode["url"] in merged or aliases & known:
-            continue
-        merged[episode["url"]] = episode
-        known.update(aliases)
-        added += 1
+        target = merged.get(episode["url"])
+        if target is None:
+            matches = {known[a]["url"]: known[a] for a in aliases if a in known}
+            if len(matches) > 1:
+                print(f"Conflicting episode aliases; skipping {episode['title']}", file=sys.stderr)
+                continue
+            target = next(iter(matches.values()), None)
+        if target is None:
+            target = episode
+            merged[target["url"]] = target
+            added += 1
+        else:
+            public_matched += 1
+        changed = preserve_richer_notes(target, episode)
+        if preserve_richer_notes(target, detail_notes.get(episode["url"], {})):
+            changed = True
+        if changed:
+            public_updated += 1
+        for alias in aliases:
+            known[alias] = target
     print(f"Added {added} missing episodes from the public Xiaoyuzhou page.")
+    print(f"Public notes: {detail_ok}/{len(recent)} detail pages available, "
+          f"{public_matched} existing episodes matched, {public_updated} notes upgraded.")
+
+    # Enrich the entire merged archive, not only the current transcript-site entries.
+    publisher_matched = 0
+    publisher_updated = 0
+    for episode in merged.values():
+        for alias in sorted(episode_aliases(episode)):
+            publisher = publisher_metadata.get(alias)
+            if publisher is not None:
+                publisher_matched += 1
+                if preserve_richer_notes(episode, publisher):
+                    publisher_updated += 1
+                break
+    print(f"Publisher notes: {publisher_matched}/{len(merged)} archive episodes matched, "
+          f"{publisher_updated} notes upgraded.")
     if len(merged) < max(MIN_EXPECTED_EPISODES, len(existing)):
         print("Merged feed would lose archived episodes; refusing to publish.", file=sys.stderr)
         return 1
