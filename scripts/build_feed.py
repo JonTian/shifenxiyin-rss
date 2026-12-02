@@ -12,6 +12,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -234,13 +235,40 @@ def notes_score(value: str) -> tuple[int, int]:
     return size, rich
 
 
+class NotesAssets(html.parser.HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.assets: set[tuple[str, str]] = set()
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        key = {"a": "href", "img": "src"}.get(tag)
+        address = dict(attrs).get(key) if key else None
+        if address and address.strip():
+            self.assets.add((tag, address.strip()))
+
+
+def notes_assets(value: str) -> set[tuple[str, str]]:
+    parser = NotesAssets()
+    parser.feed(value)
+    parser.close()
+    return parser.assets
+
+
 def preserve_richer_notes(target: dict[str, str], candidate: dict[str, str]) -> bool:
     changed = False
     for field in ("description", "content"):
         value = candidate.get(field) or ""
         old = target.get(field) or ""
-        # A short source or missing field must never erase the archived notes.
-        if value and notes_score(value) > notes_score(old):
+        if not value or value == old:
+            continue
+        old_assets = notes_assets(old)
+        new_assets = notes_assets(value)
+        if not old_assets <= new_assets:
+            continue
+        old_score, new_score = notes_score(old), notes_score(value)
+        # Rich HTML can have slightly less visible text than its plain summary.
+        adds_assets = old_assets < new_assets and 10 * new_score[0] >= 9 * old_score[0]
+        if adds_assets or new_score > old_score:
             target[field] = value
             changed = True
     return changed
@@ -258,9 +286,9 @@ def public_detail_notes(episode: dict[str, str]) -> dict[str, str]:
     item = json.loads(script[1])["props"]["pageProps"]["episode"]
     if item.get("eid") != eid or item.get("pid") != XIAOYUZHOU_ID:
         raise ValueError("Unexpected episode or podcast ID")
-    candidates = [v for v in (item.get("shownotes"), item.get("description"))
-                  if isinstance(v, str) and v.strip()]
-    notes = max(candidates, key=notes_score, default="")
+    # Xiaoyuzhou's plain description omits the publisher's clickable links.
+    notes = next((v for v in (item.get("shownotes"), item.get("description"))
+                  if isinstance(v, str) and v.strip()), "")
     return {"description": notes, "content": notes}
 
 
@@ -330,6 +358,18 @@ def build_feed(episodes: list[dict[str, str]], output: Path) -> None:
     output.write_bytes(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" + ET.tostring(root, encoding="utf-8"))
 
 
+def validate_archive_assets(existing: list[dict[str, str]], generated: list[dict[str, str]]) -> None:
+    by_guid = {episode["url"]: episode for episode in generated}
+    for previous in existing:
+        guid = previous["url"]
+        if guid not in by_guid:
+            raise ValueError(f"Missing archived episode {guid}")
+        current = by_guid[guid]
+        for field in ("description", "content"):
+            if not notes_assets(previous[field]) <= notes_assets(current[field]):
+                raise ValueError(f"Archived links or images missing for {guid} ({field})")
+
+
 def main() -> int:
     urls = sitemap_urls()
     output = Path(os.environ.get("OUTPUT", "public/feed.xml"))
@@ -367,7 +407,9 @@ def main() -> int:
                          if a in archived_by_alias), None)
         if previous:
             episode["url"] = previous["url"]
-            preserve_richer_notes(episode, previous)
+            fresh = {field: episode.get(field, "") for field in ("description", "content")}
+            episode.update({field: previous.get(field, "") for field in fresh})
+            preserve_richer_notes(episode, fresh)
             if not episode.get("transcript"):
                 episode["transcript"] = previous.get("transcript", "")
 
@@ -442,7 +484,15 @@ def main() -> int:
         print("Merged feed would lose archived episodes; refusing to publish.", file=sys.stderr)
         return 1
     output.parent.mkdir(parents=True, exist_ok=True)
-    build_feed(list(merged.values()), output)
+    with tempfile.TemporaryDirectory(dir=output.parent) as directory:
+        candidate = Path(directory) / output.name
+        build_feed(list(merged.values()), candidate)
+        try:
+            validate_archive_assets(existing, episodes_from_existing_feed(candidate))
+        except ValueError as exc:
+            print(f"{exc}; refusing to publish.", file=sys.stderr)
+            return 1
+        candidate.replace(output)
     print(
         f"Generated {output} with {len(merged)} episodes "
         f"({len(episodes)} refreshed from source, {len(existing)} retained)."
