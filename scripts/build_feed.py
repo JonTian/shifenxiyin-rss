@@ -11,11 +11,14 @@ import json
 import os
 import re
 import sys
+import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 SITE_URL = "https://shifenxiyin.com"
+XIAOYUZHOU_ID = "66b4ec5e29b084247093375f"
+XIAOYUZHOU_URL = "https://www.xiaoyuzhoufm.com"
 SITEMAP_URL = f"{SITE_URL}/sitemap.xml"
 OFFICIAL_FEED_URL = "https://feed.xyzfm.space/nc63kbv63kjh"
 DEFAULT_FEED_URL = "https://jontian.github.io/shifenxiyin-rss/feed.xml"
@@ -133,6 +136,60 @@ def episode_from_page(url: str) -> dict[str, str]:
         "audio": media["contentUrl"],
         "transcript": f'{episode["url"]}.md',
     }
+
+
+def xiaoyuzhou_episodes() -> list[dict[str, str]]:
+    """Read free episodes from the public podcast page when the sitemap lags."""
+    url = f"{XIAOYUZHOU_URL}/podcast/{XIAOYUZHOU_ID}"
+    with urllib.request.urlopen(url, timeout=20) as response:
+        page = response.read().decode("utf-8")
+    script = re.search(r'<script\b[^>]*\bid="__NEXT_DATA__"[^>]*>(.*?)</script>', page, re.S)
+    if script is None:
+        raise ValueError("No episode data on the public podcast page")
+    podcast = json.loads(script[1])["props"]["pageProps"]["podcast"]
+    if podcast["pid"] != XIAOYUZHOU_ID:
+        raise ValueError("Unexpected podcast ID")
+    episodes = []
+    for item in podcast["episodes"]:
+        if (item.get("pid") != XIAOYUZHOU_ID or item.get("payType") != "FREE"
+                or item.get("isPrivateMedia") is not False or item.get("status") != "NORMAL"):
+            continue
+        audio = (item.get("enclosure") or {}).get("url", "")
+        eid = item.get("eid", "")
+        media = urllib.parse.urlsplit(audio)
+        if (not re.fullmatch(r"[0-9a-f]{24}", eid) or media.scheme != "https"
+                or media.hostname != "media.xyzcdn.net"
+                or not media.path.startswith(f"/{XIAOYUZHOU_ID}/")):
+            print(f"Skipping unsupported public episode media: {eid}", file=sys.stderr)
+            continue
+        notes = item.get("shownotes") or item.get("description") or ""
+        duration = item.get("duration")
+        episodes.append({
+            "url": f"{XIAOYUZHOU_URL}/episode/{eid}",
+            "title": item["title"],
+            "description": notes,
+            "content": notes,
+            "published": item["pubDate"],
+            "duration": f"PT{duration}S" if isinstance(duration, int) and duration >= 0 else "",
+            "image": (podcast.get("image") or {}).get("picUrl", ""),
+            "audio": audio,
+            "transcript": "",
+        })
+    return episodes
+
+
+def episode_aliases(episode: dict[str, str]) -> set[str]:
+    audio = episode["audio"]
+    aliases = {episode_key(audio)}
+    match = re.fullmatch(r"https://www\.xiaoyuzhoufm\.com/episode/([0-9a-f]{24})", episode["url"])
+    if match:
+        aliases.add(match[1])
+    parts = urllib.parse.urlsplit(audio)
+    if parts.hostname == "media.xyzcdn.net":
+        aliases.add("media:" + parts.path)
+    elif parts.hostname == "dts-api.xiaoyuzhoufm.com" and "/media.xyzcdn.net/" in parts.path:
+        aliases.add("media:/" + parts.path.split("/media.xyzcdn.net/", 1)[1])
+    return aliases
 
 
 def episode_key(audio: str) -> str:
@@ -253,8 +310,14 @@ def main() -> int:
         print(f"Could not read publisher feed; retaining page summaries: {exc}", file=sys.stderr)
         publisher_metadata = {}
     archived = {episode["url"]: episode for episode in existing}
+    archived_by_alias = {alias: episode for episode in existing for alias in episode_aliases(episode)}
     matched = 0
     for episode in episodes:
+        # Keep an already published GUID if a transcript page appears later.
+        previous = next((archived_by_alias[a] for a in sorted(episode_aliases(episode))
+                         if a in archived_by_alias), None)
+        if previous and episode["url"] not in archived:
+            episode["url"] = previous["url"]
         publisher = publisher_metadata.get(episode_key(episode["audio"]))
         if publisher:
             matched += 1
@@ -274,6 +337,21 @@ def main() -> int:
     # retaining every archived item already in the published feed.
     merged = {episode["url"]: episode for episode in existing}
     merged.update({episode["url"]: episode for episode in episodes})
+    try:
+        public_episodes = xiaoyuzhou_episodes()
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(f"Could not read public Xiaoyuzhou episodes: {exc}", file=sys.stderr)
+        public_episodes = []
+    known = {alias for episode in merged.values() for alias in episode_aliases(episode)}
+    added = 0
+    for episode in public_episodes:
+        aliases = episode_aliases(episode)
+        if episode["url"] in merged or aliases & known:
+            continue
+        merged[episode["url"]] = episode
+        known.update(aliases)
+        added += 1
+    print(f"Added {added} missing episodes from the public Xiaoyuzhou page.")
     if len(merged) < max(MIN_EXPECTED_EPISODES, len(existing)):
         print("Merged feed would lose archived episodes; refusing to publish.", file=sys.stderr)
         return 1
